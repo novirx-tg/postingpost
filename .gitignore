@@ -2,7 +2,9 @@
 *.db
 *.db-shm
 *.db-wal
+*.db-journal
 *.sqlite3
+data/
 
 # Environment variables
 .env
@@ -12,6 +14,8 @@ __pycache__/
 *.pyc
 *.pyo
 *.pyd
+.pytest_cache/
+.ruff_cache/
 
 # Visual Studio Code / IDEs
 .vscode/

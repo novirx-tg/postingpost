@@ -1,7 +1,6 @@
-aiogram>=3.4.0
-aiosqlite>=0.20.0
-apscheduler>=3.10.0
-pydantic-settings>=2.0.0
-python-dotenv>=1.0.0
-tzlocal>=5.0
-
+aiogram>=3.29,<4
+aiosqlite>=0.20,<1
+apscheduler>=3.10,<4
+python-dotenv>=1.0,<2
+tzdata>=2024.1
+tzlocal>=5.0,<6

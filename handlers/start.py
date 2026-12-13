@@ -1,9 +1,14 @@
 from aiogram import Router, F
-from aiogram.filters import CommandStart
+from aiogram.filters import Command, CommandStart
+from aiogram.fsm.context import FSMContext
 from aiogram.types import Message, ReplyKeyboardMarkup, KeyboardButton
-from database import Database
 
-router = Router()
+from config import BOT_VERSION
+from database import Database
+from handlers.common import escape_html, reset_creation_state
+
+router = Router(name="start")
+
 
 def get_main_menu_keyboard() -> ReplyKeyboardMarkup:
     keyboard = [
@@ -13,17 +18,19 @@ def get_main_menu_keyboard() -> ReplyKeyboardMarkup:
     ]
     return ReplyKeyboardMarkup(keyboard=keyboard, resize_keyboard=True)
 
+
 @router.message(CommandStart())
-async def cmd_start(message: Message, db: Database):
+async def cmd_start(message: Message, state: FSMContext, db: Database):
+    await reset_creation_state(message.bot, message.chat.id, state, db)
     user_id = message.from_user.id
     username = message.from_user.username or ""
     first_name = message.from_user.first_name or ""
-    
+
     # Save user to DB
     await db.add_user(user_id, username, first_name)
-    
+
     welcome_text = (
-        f"Привет, {first_name}! 👋\n\n"
+        f"Привет, {escape_html(first_name)}! 👋\n\n"
         "Я бот для постинга в твои Telegram-каналы.\n\n"
         "С моей помощью ты можешь:\n"
         "• Добавлять свои каналы\n"
@@ -35,13 +42,21 @@ async def cmd_start(message: Message, db: Database):
         "• Планировать публикации на нужное время\n\n"
         "Для начала добавь хотя бы один канал в разделе «📢 Мои каналы»."
     )
-    
+
     await message.answer(welcome_text, reply_markup=get_main_menu_keyboard())
 
+
+@router.message(Command("cancel"))
+async def cmd_cancel(message: Message, state: FSMContext, db: Database):
+    await reset_creation_state(message.bot, message.chat.id, state, db)
+    await message.answer("❌ Действие отменено.", reply_markup=get_main_menu_keyboard())
+
+
+@router.message(Command("help"))
 @router.message(F.text == "❓ Справка")
 async def cmd_help(message: Message):
     help_text = (
-        "ℹ️ <b>Справка по боту v1.0.2</b>\n\n"
+        f"ℹ️ <b>Справка по боту v{BOT_VERSION}</b>\n\n"
         "<b>📢 Добавление канала:</b>\n"
         "Перейдите в «Мои каналы» -> «➕ Добавить канал». Выберите канал, в котором вы являетесь создателем или администратором. "
         "Убедитесь, что боту выданы права на публикацию сообщений.\n\n"
@@ -55,6 +70,10 @@ async def cmd_help(message: Message):
         "   • <b>Превью ссылок</b> — выбор показа ссылки над текстом, компактного вида или отключения.\n"
         "4. Выберите «Опубликовать сейчас» или «Отложить публикацию».\n\n"
         "<b>📅 Отложенные посты:</b>\n"
-        "Просмотр, редактирование и отмена запланированных публикаций."
+        "Просмотр, редактирование и отмена запланированных публикаций.\n\n"
+        "<b>🛠 Команды:</b>\n"
+        "/start — главное меню\n"
+        "/help — эта справка\n"
+        "/cancel — отменить создание поста"
     )
-    await message.answer(help_text, parse_mode="HTML")
+    await message.answer(help_text)

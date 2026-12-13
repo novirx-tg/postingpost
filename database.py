@@ -1,17 +1,18 @@
-import aiosqlite
 import json
 import logging
-from datetime import datetime
 from typing import Any, Dict, List, Optional
+
+import aiosqlite
 
 logger = logging.getLogger(__name__)
 
+
 class Database:
     ALLOWED_POST_COLUMNS = {
-        'user_id', 'channel_id', 'content_type', 'text', 'media_file_id', 
-        'buttons_json', 'reactions_json', 'message_effect_id', 'parse_mode', 
-        'status', 'scheduled_at', 'table_matrix_json', 'from_chat_id', 
-        'source_message_id', 'show_caption_above_media', 'has_spoiler', 
+        'user_id', 'channel_id', 'content_type', 'text', 'media_file_id',
+        'buttons_json', 'reactions_json', 'message_effect_id', 'parse_mode',
+        'status', 'scheduled_at', 'table_matrix_json', 'from_chat_id',
+        'source_message_id', 'show_caption_above_media', 'has_spoiler',
         'link_preview_options_json', 'star_count', 'poll_data_json'
     }
 
@@ -41,8 +42,13 @@ class Database:
         return self._conn
 
     async def close(self):
-        """Safely closes the persistent database connection."""
+        """Checkpoint WAL and safely close the persistent database connection."""
         if self._conn is not None:
+            try:
+                await self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                await self._conn.commit()
+            except Exception as exc:  # noqa: BLE001 - shutdown should never crash
+                logger.warning("WAL checkpoint failed during shutdown: %s", exc)
             await self._conn.close()
             self._conn = None
             logger.info("aiosqlite connection closed.")
@@ -54,8 +60,23 @@ class Database:
         from migrations import migrate
         await migrate(self.db_path)
 
-
     # ------------------- Users -------------------
+    async def ensure_user(self, user_id: int, username: Optional[str] = None,
+                          first_name: Optional[str] = None) -> None:
+        """Make sure a users row exists (posts/channels have foreign keys to it)."""
+        conn = await self.get_connection()
+        await conn.execute(
+            """
+            INSERT INTO users (user_id, username, first_name)
+            VALUES (?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                username = COALESCE(excluded.username, users.username),
+                first_name = COALESCE(excluded.first_name, users.first_name)
+            """,
+            (user_id, username, first_name),
+        )
+        await conn.commit()
+
     async def add_user(self, user_id: int, username: str, first_name: str):
         conn = await self.get_connection()
         await conn.execute("""
@@ -64,27 +85,32 @@ class Database:
             ON CONFLICT(user_id) DO UPDATE SET
                 username = excluded.username,
                 first_name = excluded.first_name
-        """, (user_id, username, first_name))
+        """, (user_id, username or "", first_name or ""))
         await conn.commit()
 
     # ------------------- Channels -------------------
     async def add_channel(self, channel_id: int, title: str, username: str, user_id: int):
         conn = await self.get_connection()
-        # Add to channels if not exists
-        await conn.execute("""
-            INSERT INTO channels (channel_id, title, username)
-            VALUES (?, ?, ?)
-            ON CONFLICT(channel_id) DO UPDATE SET
-                title = excluded.title,
-                username = excluded.username
-        """, (channel_id, title, username))
-        
-        # Link to user
-        await conn.execute("""
-            INSERT OR IGNORE INTO user_channels (user_id, channel_id)
-            VALUES (?, ?)
-        """, (user_id, channel_id))
-        await conn.commit()
+        await self.ensure_user(user_id)
+        try:
+            # Add or refresh the channel itself
+            await conn.execute("""
+                INSERT INTO channels (channel_id, title, username)
+                VALUES (?, ?, ?)
+                ON CONFLICT(channel_id) DO UPDATE SET
+                    title = excluded.title,
+                    username = excluded.username
+            """, (channel_id, title or "", username or ""))
+
+            # Link the channel to the user
+            await conn.execute("""
+                INSERT OR IGNORE INTO user_channels (user_id, channel_id)
+                VALUES (?, ?)
+            """, (user_id, channel_id))
+            await conn.commit()
+        except Exception:
+            await conn.rollback()
+            raise
 
     async def remove_channel(self, channel_id: int, user_id: int):
         conn = await self.get_connection()
@@ -97,7 +123,7 @@ class Database:
     async def get_channels_by_user(self, user_id: int) -> List[Dict[str, Any]]:
         conn = await self.get_connection()
         async with conn.execute("""
-            SELECT c.channel_id, c.title, c.username 
+            SELECT c.channel_id, c.title, c.username
             FROM channels c
             JOIN user_channels uc ON c.channel_id = uc.channel_id
             WHERE uc.user_id = ?
@@ -106,10 +132,19 @@ class Database:
             rows = await cursor.fetchall()
             return [dict(row) for row in rows]
 
+    async def get_channel(self, channel_id: int) -> Optional[Dict[str, Any]]:
+        conn = await self.get_connection()
+        async with conn.execute(
+            "SELECT channel_id, title, username FROM channels WHERE channel_id = ?",
+            (channel_id,),
+        ) as cursor:
+            row = await cursor.fetchone()
+            return dict(row) if row else None
+
     # ------------------- Posts -------------------
-    async def create_post(self, user_id: int, channel_id: int, content_type: str = 'text', 
-                          text: Optional[str] = None, media_file_id: Optional[str] = None, 
-                          buttons_json: Optional[str] = None, reactions_json: Optional[str] = None, 
+    async def create_post(self, user_id: int, channel_id: int, content_type: str = 'text',
+                          text: Optional[str] = None, media_file_id: Optional[str] = None,
+                          buttons_json: Optional[str] = None, reactions_json: Optional[str] = None,
                           status: str = 'draft', scheduled_at: Optional[str] = None,
                           message_effect_id: Optional[str] = None, parse_mode: str = 'HTML',
                           table_matrix_json: Optional[str] = None, from_chat_id: Optional[int] = None,
@@ -120,28 +155,33 @@ class Database:
                           star_count: int = 0,
                           poll_data_json: Optional[str] = None) -> int:
         conn = await self.get_connection()
-        async with conn.execute("""
-            INSERT INTO posts (
-                user_id, channel_id, content_type, text, media_file_id, 
-                buttons_json, reactions_json, message_effect_id, parse_mode, 
+        await self.ensure_user(user_id)
+        try:
+            async with conn.execute("""
+                INSERT INTO posts (
+                    user_id, channel_id, content_type, text, media_file_id,
+                    buttons_json, reactions_json, message_effect_id, parse_mode,
+                    status, scheduled_at, table_matrix_json, from_chat_id, source_message_id,
+                    show_caption_above_media, has_spoiler, link_preview_options_json,
+                    star_count, poll_data_json
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                user_id, channel_id, content_type, text, media_file_id,
+                buttons_json, reactions_json, message_effect_id, parse_mode,
                 status, scheduled_at, table_matrix_json, from_chat_id, source_message_id,
-                show_caption_above_media, has_spoiler, link_preview_options_json,
-                star_count, poll_data_json
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (
-            user_id, channel_id, content_type, text, media_file_id, 
-            buttons_json, reactions_json, message_effect_id, parse_mode, 
-            status, scheduled_at, table_matrix_json, from_chat_id, source_message_id,
-            1 if show_caption_above_media else 0,
-            1 if has_spoiler else 0,
-            link_preview_options_json,
-            star_count,
-            poll_data_json
-        )) as cursor:
-            post_id = cursor.lastrowid
-            await conn.commit()
-            return post_id
+                1 if show_caption_above_media else 0,
+                1 if has_spoiler else 0,
+                link_preview_options_json,
+                int(star_count or 0),
+                poll_data_json
+            )) as cursor:
+                post_id = cursor.lastrowid
+                await conn.commit()
+                return post_id
+        except Exception:
+            await conn.rollback()
+            raise
 
     async def update_post(self, post_id: int, **kwargs):
         if not kwargs:
@@ -157,11 +197,15 @@ class Database:
             fields.append(f"{key} = ?")
             values.append(val)
         values.append(post_id)
-        
+
         conn = await self.get_connection()
         query = f"UPDATE posts SET {', '.join(fields)} WHERE post_id = ?"
-        await conn.execute(query, tuple(values))
-        await conn.commit()
+        try:
+            await conn.execute(query, tuple(values))
+            await conn.commit()
+        except Exception:
+            await conn.rollback()
+            raise
 
     async def get_post(self, post_id: int) -> Optional[Dict[str, Any]]:
         conn = await self.get_connection()
@@ -183,7 +227,7 @@ class Database:
     async def get_scheduled_posts_by_user(self, user_id: int) -> List[Dict[str, Any]]:
         conn = await self.get_connection()
         async with conn.execute("""
-            SELECT p.*, c.title as channel_title 
+            SELECT p.*, c.title as channel_title
             FROM posts p
             JOIN channels c ON p.channel_id = c.channel_id
             WHERE p.user_id = ? AND p.status = 'scheduled'
@@ -194,19 +238,20 @@ class Database:
 
     async def get_history_posts(self, user_id: int, limit: int = 10) -> List[Dict[str, Any]]:
         conn = await self.get_connection()
+        limit = max(1, min(int(limit or 10), 100))
         async with conn.execute("""
-            SELECT p.*, c.title as channel_title 
+            SELECT p.*, c.title as channel_title
             FROM posts p
             JOIN channels c ON p.channel_id = c.channel_id
             WHERE p.user_id = ? AND p.status = 'posted'
-            ORDER BY p.created_at DESC
+            ORDER BY p.created_at DESC, p.post_id DESC
             LIMIT ?
         """, (user_id, limit)) as cursor:
             rows = await cursor.fetchall()
             return [dict(row) for row in rows]
 
     # ------------------- Media Groups (Albums) -------------------
-    async def add_post_media(self, post_id: int, media_type: str, file_id: str, 
+    async def add_post_media(self, post_id: int, media_type: str, file_id: str,
                              position: int = 0, has_spoiler: bool = False) -> int:
         conn = await self.get_connection()
         async with conn.execute("""
@@ -220,8 +265,8 @@ class Database:
     async def get_post_media(self, post_id: int) -> List[Dict[str, Any]]:
         conn = await self.get_connection()
         async with conn.execute("""
-            SELECT * FROM post_media 
-            WHERE post_id = ? 
+            SELECT * FROM post_media
+            WHERE post_id = ?
             ORDER BY position ASC, media_id ASC
         """, (post_id,)) as cursor:
             rows = await cursor.fetchall()
@@ -238,12 +283,23 @@ class Database:
         await conn.commit()
 
     # ------------------- Sent Posts & History -------------------
-    async def add_sent_post(self, channel_id: int, message_id: int, post_id: int):
+    async def add_sent_post(self, channel_id: int, message_id: int, post_id: int,
+                            message_kind: str = 'content'):
+        """Remember a message that belongs to a post.
+
+        ``message_kind`` is one of:
+        - ``content``  — the main message (text, media, poll, first album item)
+        - ``keyboard`` — a service message that carries inline buttons for an album
+        - ``text``     — a separate text message (for stickers/video notes)
+        """
         conn = await self.get_connection()
         await conn.execute("""
-            INSERT OR REPLACE INTO sent_posts (channel_id, message_id, post_id)
-            VALUES (?, ?, ?)
-        """, (channel_id, message_id, post_id))
+            INSERT INTO sent_posts (channel_id, message_id, post_id, message_kind)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(channel_id, message_id) DO UPDATE SET
+                post_id = excluded.post_id,
+                message_kind = excluded.message_kind
+        """, (channel_id, message_id, post_id, message_kind or 'content'))
         await conn.commit()
 
     async def get_post_by_sent_msg(self, channel_id: int, message_id: int) -> Optional[Dict[str, Any]]:
@@ -259,7 +315,10 @@ class Database:
     async def get_sent_messages_by_post_id(self, post_id: int) -> List[Dict[str, Any]]:
         conn = await self.get_connection()
         async with conn.execute("""
-            SELECT channel_id, message_id FROM sent_posts WHERE post_id = ?
+            SELECT channel_id, message_id, COALESCE(message_kind, 'content') AS message_kind
+            FROM sent_posts
+            WHERE post_id = ?
+            ORDER BY message_id ASC
         """, (post_id,)) as cursor:
             rows = await cursor.fetchall()
             return [dict(row) for row in rows]
@@ -271,46 +330,60 @@ class Database:
         Returns the updated count of all reactions for this post.
         """
         conn = await self.get_connection()
-        async with conn.execute(
-            "SELECT reaction FROM votes WHERE post_id = ? AND user_id = ?", 
-            (post_id, user_id)
-        ) as cursor:
-            row = await cursor.fetchone()
-            
-        if row:
-            existing_reaction = row[0]
-            if existing_reaction == reaction:
-                # User clicked the same reaction -> toggle off (remove)
-                await conn.execute("DELETE FROM votes WHERE post_id = ? AND user_id = ?", (post_id, user_id))
+        try:
+            async with conn.execute(
+                "SELECT reaction FROM votes WHERE post_id = ? AND user_id = ?",
+                (post_id, user_id)
+            ) as cursor:
+                row = await cursor.fetchone()
+
+            if row:
+                existing_reaction = row[0]
+                if existing_reaction == reaction:
+                    # User clicked the same reaction -> toggle off (remove)
+                    await conn.execute(
+                        "DELETE FROM votes WHERE post_id = ? AND user_id = ?",
+                        (post_id, user_id),
+                    )
+                else:
+                    # User clicked a different reaction -> update
+                    await conn.execute(
+                        "UPDATE votes SET reaction = ? WHERE post_id = ? AND user_id = ?",
+                        (reaction, post_id, user_id),
+                    )
             else:
-                # User clicked different reaction -> update
-                await conn.execute("UPDATE votes SET reaction = ? WHERE post_id = ? AND user_id = ?", (reaction, post_id, user_id))
-        else:
-            # New vote
-            await conn.execute("INSERT INTO votes (post_id, user_id, reaction) VALUES (?, ?, ?)", (post_id, user_id, reaction))
-        
-        await conn.commit()
+                await conn.execute(
+                    "INSERT INTO votes (post_id, user_id, reaction) VALUES (?, ?, ?)",
+                    (post_id, user_id, reaction),
+                )
+            await conn.commit()
+        except Exception:
+            await conn.rollback()
+            raise
         return await self.get_post_reactions_count(post_id)
 
     async def get_post_reactions_count(self, post_id: int) -> dict:
         conn = await self.get_connection()
         async with conn.execute("SELECT reactions_json FROM posts WHERE post_id = ?", (post_id,)) as cursor:
             row = await cursor.fetchone()
-            
+
         if not row or not row[0]:
             return {}
-        
+
         try:
             reactions_list = json.loads(row[0])
         except Exception:
             return {}
 
-        counts = {r: 0 for r in reactions_list}
-        
+        if not isinstance(reactions_list, list):
+            return {}
+
+        counts = {r: 0 for r in reactions_list if isinstance(r, str)}
+
         async with conn.execute("""
-            SELECT reaction, COUNT(*) as cnt 
-            FROM votes 
-            WHERE post_id = ? 
+            SELECT reaction, COUNT(*) as cnt
+            FROM votes
+            WHERE post_id = ?
             GROUP BY reaction
         """, (post_id,)) as cursor:
             for r_row in await cursor.fetchall():
@@ -318,5 +391,5 @@ class Database:
                 count = r_row[1]
                 if react in counts:
                     counts[react] = count
-                
+
         return counts

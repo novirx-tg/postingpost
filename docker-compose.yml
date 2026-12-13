@@ -5,5 +5,9 @@
     restart: unless-stopped
     env_file:
       - .env
+    environment:
+      # SQLite lives in a directory so the -wal/-shm files survive restarts too.
+      DATABASE_PATH: /app/data/posting_bot.db
     volumes:
-      - ./posting_bot.db:/app/posting_bot.db
+      - ./data:/app/data
+    stop_grace_period: 30s

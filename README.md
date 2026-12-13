@@ -4,14 +4,28 @@
 
 **Многофункциональный Telegram-бот для управления постами в каналах**
 
-[![Python](https://img.shields.io/badge/Python-3.9%2B-blue?logo=python&logoColor=white)](https://python.org)
-[![aiogram](https://img.shields.io/badge/aiogram-3.4%2B-2CA5E0?logo=telegram&logoColor=white)](https://aiogram.dev)
+[![Python](https://img.shields.io/badge/Python-3.10%2B-blue?logo=python&logoColor=white)](https://python.org)
+[![aiogram](https://img.shields.io/badge/aiogram-3.29%2B-2CA5E0?logo=telegram)](https://aiogram.dev)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Telegram Bot](https://img.shields.io/badge/Bot-%40postingdbot-2CA5E0?logo=telegram)](https://t.me/postingdbot)
 
 *Медиафайлы · Цветные кнопки · Реакции-голосования · Отложенная публикация · Редактирование постов*
 
 </div>
+
+---
+
+## 🚀 Что нового в версии 1.1.4
+
+- **🕒 Единое московское время**: расписание и отображение дат теперь всегда работают в `Europe/Moscow` (UTC+3), независимо от часового пояса сервера. Планировщик получил `misfire_grace_time`, чтобы пост не терялся при кратковременной задержке event loop.
+- **🧹 Чистый предпросмотр**: старые предпросмотры (включая все сообщения альбома и вспомогательный текст) удаляются после отправки нового. Больше никаких «призраков» в чате.
+- **✂️ Лимиты Telegram**: предпросмотр и публикация проверяют 4096 символов для текста и 1024 для подписи, а альбом ограничен 10 элементами. Длинный текст аккуратно сокращается в предпросмотре.
+- **🖼️ Альбом из одного элемента**: отправляется как обычное фото/видео, а не ломается на `send_media_group`.
+- **🔗 Кнопки на альбомах**: инлайн-клавиатура крепится к первому сообщению альбома (с fallback на отдельное служебное сообщение), поэтому реакции и кнопки работают и у альбомов.
+- **🧩 Новое в БД (миграция v5)**: у `sent_posts` появился `message_kind` (`content` / `keyboard` / `text`), добавлены индексы для выборок истории и планировщика. Редактирование постов больше не пытается изменить служебные сообщения.
+- **🛡️ Надёжность**: graceful shutdown с WAL-checkpoint, каскадное удаление, `ensure_user` для foreign keys, защита от конкурентных обновлений FSM (`SimpleEventIsolation`), понятные ошибки Telegram вместо «не удалось отправить».
+- **🐳 Docker**: база данных вынесена в каталог `./data`, чтобы `-wal/-shm` переживали перезапуски контейнера.
+- **✅ Тесты**: `python -m unittest discover -s tests -v`.
 
 ---
 
@@ -155,7 +169,7 @@
 ## 🛠️ Установка и запуск
 
 ### Требования
-- Python **3.9+**
+- Python **3.10+**
 - Токен бота от [@BotFather](https://t.me/BotFather)
 - Права администратора в целевом Telegram-канале
 
@@ -193,28 +207,50 @@ python main.py
 ```
 postingpost/
 ├── main.py                    # Точка входа, инициализация бота
-├── config.py                  # Загрузка конфигурации из .env
+├── config.py                  # Загрузка конфигурации из .env, московское время
 ├── database.py                # Асинхронная работа с SQLite (aiosqlite)
+├── migrations.py              # Версионированные миграции схемы БД
 ├── requirements.txt
 ├── .env.template              # Шаблон конфигурации
+├── Dockerfile
+├── docker-compose.yml
 ├── handlers/
-│   ├── start.py               # /start, главное меню
+│   ├── start.py               # /start, /help, /cancel, главное меню
 │   ├── channels.py            # Управление каналами
 │   ├── post_creator.py        # Конструктор постов (FSM)
 │   ├── history.py             # История и редактирование постов
-│   └── scheduler.py           # Управление запланированными постами
-└── services/
-    ├── post_service.py        # Логика отправки постов, сборка клавиатур
-    ├── scheduler_service.py   # Планировщик APScheduler
-    └── table_service.py       # Обработка и форматирование таблиц
+│   ├── scheduler.py           # Управление запланированными постами
+│   ├── common.py              # Общие помощники (HTML, предпросмотры)
+│   └── fallback.py            # Ответы на устаревшие кнопки и команды
+├── services/
+│   ├── post_service.py        # Логика отправки постов, сборка клавиатур
+│   ├── scheduler_service.py   # Планировщик APScheduler
+│   ├── table_service.py       # Обработка и форматирование таблиц
+│   └── errors.py              # Понятные тексты ошибок Telegram
+└── tests/
+    └── test_smoke.py          # Смоук-тесты без сети
 ```
+
+---
+
+## 🐳 Docker
+
+```bash
+mkdir -p data
+# при переходе со старой версии перенесите базу:
+# mv posting_bot.db data/posting_bot.db
+docker compose up -d --build
+```
+
+Каталог `data` монтируется в контейнер целиком, поэтому WAL-файлы SQLite
+(`*.db-wal`, `*.db-shm`) не теряются при перезапуске.
 
 ---
 
 ## 🔒 Безопасность
 
 - Файл `.env` с токеном **не загружается** в репозиторий (добавлен в `.gitignore`)
-- База данных `posting_bot.db` также исключена из коммитов
+- База данных `posting_bot.db` и каталог `data/` исключены из коммитов
 - Каждый пользователь видит только свои каналы и посты
 
 ---
@@ -223,12 +259,12 @@ postingpost/
 
 | Библиотека | Версия | Назначение |
 |-----------|--------|------------|
-| `aiogram` | ≥ 3.4.0 | Асинхронный Telegram Bot API фреймворк |
-| `aiosqlite` | ≥ 0.20.0 | Асинхронный драйвер SQLite без блокировок Event Loop |
-| `apscheduler` | ≥ 3.10.0 | Планировщик задач |
-| `pydantic-settings` | ≥ 2.0.0 | Конфигурация приложения |
-| `python-dotenv` | ≥ 1.0.0 | Загрузка переменных окружения |
-| `tzlocal` | ≥ 5.0 | Работа с временными зонами |
+| `aiogram` | ≥ 3.29, < 4 | Асинхронный Telegram Bot API фреймворк |
+| `aiosqlite` | ≥ 0.20, < 1 | Асинхронный драйвер SQLite без блокировок Event Loop |
+| `apscheduler` | ≥ 3.10, < 4 | Планировщик задач |
+| `python-dotenv` | ≥ 1.0, < 2 | Загрузка переменных окружения |
+| `tzdata` | ≥ 2024.1 | База часовых поясов (Windows, slim-образы) |
+| `tzlocal` | ≥ 5.0, < 6 | Локальная временная зона для APScheduler |
 
 ---
 

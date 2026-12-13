@@ -1,5 +1,6 @@
-import aiosqlite
 import logging
+
+import aiosqlite
 
 logger = logging.getLogger(__name__)
 
@@ -83,7 +84,17 @@ MIGRATIONS = [
         ALTER TABLE posts ADD COLUMN star_count INTEGER DEFAULT 0;
         ALTER TABLE posts ADD COLUMN poll_data_json TEXT;
     """),
+    (5, """
+        ALTER TABLE sent_posts ADD COLUMN message_kind TEXT DEFAULT 'content';
+        CREATE INDEX IF NOT EXISTS idx_posts_user_status ON posts(user_id, status);
+        CREATE INDEX IF NOT EXISTS idx_posts_status ON posts(status);
+        CREATE INDEX IF NOT EXISTS idx_posts_channel ON posts(channel_id);
+        CREATE INDEX IF NOT EXISTS idx_sent_posts_post_id ON sent_posts(post_id);
+        CREATE INDEX IF NOT EXISTS idx_votes_post_id ON votes(post_id);
+        CREATE INDEX IF NOT EXISTS idx_user_channels_user ON user_channels(user_id);
+    """),
 ]
+
 
 async def get_schema_version(db: aiosqlite.Connection) -> int:
     await db.execute("CREATE TABLE IF NOT EXISTS schema_version (v INTEGER NOT NULL)")
@@ -91,37 +102,45 @@ async def get_schema_version(db: aiosqlite.Connection) -> int:
     row = await cur.fetchone()
     if row is None:
         # Check legacy schema_migrations table if database was created by previous version
-        legacy_cur = await db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='schema_migrations'")
-        if await legacy_cur.fetchone():
+        legacy_cur = await db.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='schema_migrations'"
+        )
+        legacy_table = await legacy_cur.fetchone()
+        if legacy_table:
             ver_cur = await db.execute("SELECT MAX(version) FROM schema_migrations")
             ver_row = await ver_cur.fetchone()
             legacy_v = ver_row[0] if ver_row and ver_row[0] is not None else 0
             await db.execute("INSERT INTO schema_version (v) VALUES (?)", (legacy_v,))
             await db.commit()
-            return legacy_v
+            logger.info("[migrate] adopted legacy schema version %s", legacy_v)
+            return int(legacy_v)
         await db.execute("INSERT INTO schema_version (v) VALUES (0)")
         await db.commit()
         return 0
-    return row[0]
+    return int(row[0])
+
 
 async def migrate(db_path: str):
     async with aiosqlite.connect(db_path) as db:
         await db.execute("PRAGMA journal_mode=WAL")
         await db.execute("PRAGMA foreign_keys=ON")
+        await db.execute("PRAGMA busy_timeout=5000")
         current = await get_schema_version(db)
         for version, sql in MIGRATIONS:
-            if version > current:
-                # Handle possible already existing columns gracefully
-                statements = [s.strip() for s in sql.strip().split(";") if s.strip()]
-                for statement in statements:
-                    try:
-                        await db.execute(statement)
-                    except aiosqlite.OperationalError as oe:
-                        if "duplicate column name" in str(oe).lower():
-                            pass
-                        else:
-                            raise oe
-                await db.execute("UPDATE schema_version SET v = ?", (version,))
-                await db.commit()
-                print(f"[migrate] applied v{version}")
-                logger.info(f"[migrate] applied v{version}")
+            if version <= current:
+                continue
+            statements = [part.strip() for part in sql.strip().split(";") if part.strip()]
+            for statement in statements:
+                try:
+                    await db.execute(statement)
+                except aiosqlite.OperationalError as oe:
+                    # A previous partially-applied migration may have already
+                    # created the column. Everything else must be reported.
+                    if "duplicate column name" in str(oe).lower():
+                        continue
+                    raise
+            await db.execute("UPDATE schema_version SET v = ?", (version,))
+            await db.commit()
+            current = version
+            print(f"[migrate] applied v{version}")
+            logger.info("[migrate] applied v%s", version)

@@ -1,15 +1,27 @@
+import logging
 import os
+from datetime import timedelta, timezone
+from zoneinfo import ZoneInfo
+
 from dotenv import load_dotenv
 
 # Load environment variables from .env file
 load_dotenv()
 
-BOT_TOKEN = os.getenv("BOT_TOKEN")
+logger = logging.getLogger(__name__)
 
-if not BOT_TOKEN or BOT_TOKEN == "YOUR_TELEGRAM_BOT_TOKEN":
-    # Let's not raise an exception immediately during import, so that the code is testable,
-    # but we'll print a warning or allow fallback.
-    # We will check it when starting the bot in main.py.
-    pass
+BOT_TOKEN = (os.getenv("BOT_TOKEN") or "").strip()
+DATABASE_PATH = (os.getenv("DATABASE_PATH") or "posting_bot.db").strip()
 
-DATABASE_PATH = "posting_bot.db"
+# The bot always speaks about Moscow time in its UI, so use it as the single
+# canonical timezone for scheduling and displaying dates.
+try:
+    MOSCOW_TZ = ZoneInfo("Europe/Moscow")
+except Exception:  # pragma: no cover - only on systems without tzdata
+    logger.warning(
+        "Не удалось загрузить Europe/Moscow из базы часовых поясов, "
+        "используется фиксированное смещение UTC+3. Установите пакет tzdata."
+    )
+    MOSCOW_TZ = timezone(timedelta(hours=3), name="MSK")
+
+BOT_VERSION = "1.1.4"
